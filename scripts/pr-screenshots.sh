@@ -41,6 +41,9 @@ command -v jq > /dev/null || fail "jq is required"
 
 images=("$@")
 for f in "${images[@]}"; do
+    # a symlink could point at any file the caller can read (a gh config, a
+    # key) and publish it for good on the branch: take only regular files
+    [ ! -L "$f" ] || fail "$f is a symlink: pass the image file itself"
     [ -f "$f" ] || fail "$f is not a file"
     case "$(printf '%s' "${f##*.}" | tr '[:upper:]' '[:lower:]')" in
         png|jpg|jpeg|gif|webp) ;;
@@ -49,6 +52,12 @@ for f in "${images[@]}"; do
     name="$(basename -- "$f")"
     [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || fail "$name: use letters, digits, dots, dashes and underscores in file names"
     [ -n "${name%.*}" ] || fail "$name: the name before the extension is the caption, so it can't be empty"
+    # the contents must be an image too, whatever the name or a link in a
+    # parent directory says
+    case "$(head -c 12 -- "$f" | od -An -tx1 | tr -d ' \n')" in
+        89504e470d0a1a0a*|ffd8ff*|474946383[79]61*|52494646????????57454250) ;;
+        *) fail "$f: its contents are not a png, jpg, gif or webp image" ;;
+    esac
     size="$(wc -c < "$f")"  # macOS pads the count with spaces
     [ "$((size))" -le 10485760 ] || fail "$f is over 10 MB: resize it"
 done
