@@ -2,3 +2,5 @@ node_modules
 dist
 demo-dist
 package-lock.json
+# Shared across repositories; kept byte-identical to the other copies
+.github/workflows/codex-review-for-agents.yml
