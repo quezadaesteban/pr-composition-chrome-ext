@@ -146,7 +146,8 @@ stamp="$(jq -cn \
 marker="<!-- local-verification:v1 $stamp -->"
 
 # read the body again: it may have been edited while the tests ran
-body="$(gh api "repos/$repo/pulls/$pr_number" --jq '.body // ""')"
+# a description saved from the web has CRLF line endings: work on LF
+body="$(gh api "repos/$repo/pulls/$pr_number" --jq '.body // ""' | tr -d '\r')"
 # one stamp per PR: replace the previous one, keep everything else in the body as written
 body="$(printf '%s' "$body" | sed -E '/<!-- local-verification:v1 .* -->/d')"
 # Claude Code cloud sessions edit PRs through a proxy that appends a

@@ -84,6 +84,7 @@ jobs:
                 ^\.github/
                 ^\.claude/(settings|hooks/)
                 ^scripts/pr-verify\.sh$
+                ^scripts/pr-screenshots\.sh$
                 # what the extension may reach, and what ships to the store
                 ^extension/manifest\.json$
                 ^package(-lock)?\.json$
