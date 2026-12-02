@@ -2,9 +2,16 @@ name: Trigger Codex Review for Agent PRs
 
 # Codex automatic reviews run under the ChatGPT account linked to the GitHub user
 # who opens the PR. PRs opened by nexlab-agents are not linked to Esteban's account,
-# so this posts “@codex review” as quezadaesteban via a tightly scoped fine-grained PAT.
-# pull_request_target runs this file as it is on main, never a PR's copy of it, so a PR cannot change the step
-# that holds the PAT; the job checks nothing out and runs no code from the PR.
+# so this posts “@codex review” as quezadaesteban with OWNER_TOKEN, a fine-grained PAT of that account.
+# pull_request_target runs this file as it is on the PR's base branch, never the PR's copy,
+# and the job checks nothing out and runs no code from the PR.
+#
+# OWNER_TOKEN acts as quezadaesteban, so it is a secret of the owner-token environment,
+# whose deployment branches are limited to the default branch: a job can read it only
+# while running as that branch. A workflow an agent adds on its own branch, or a PR
+# aimed at a branch the agent created, runs as that branch and gets nothing. Never
+# make it a repository secret: those reach every branch's workflows. PRs into any
+# other base branch are skipped below for the same reason.
 #
 # Codex re-reviews new commits on its own only for PRs opened by the linked account,
 # so an agent PR used to get exactly one review: whatever the agent pushed after the
@@ -30,10 +37,12 @@ jobs:
         if: >-
             github.event.pull_request.user.login == 'nexlab-agents' &&
             !github.event.pull_request.draft &&
-            github.event.pull_request.head.repo.full_name == github.repository
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.base.ref == github.event.repository.default_branch
         runs-on: ubuntu-latest
         timeout-minutes: 10
-        # GITHUB_TOKEN reads the PR and labels it at the cap. The PAT is used for
+        environment: owner-token
+        # GITHUB_TOKEN reads the PR and labels it at the cap. OWNER_TOKEN is used for
         # nothing but posting “@codex review”
         permissions:
             pull-requests: write
@@ -54,11 +63,11 @@ jobs:
         steps:
             - name: Request a Codex review of the current head
               env:
-                  TRIGGER_PAT: ${{ secrets.CODEX_REVIEW_TRIGGER_PAT }}
+                  TRIGGER_PAT: ${{ secrets.OWNER_TOKEN }}
               run: |
                   set -euo pipefail
                   if [ -z "$TRIGGER_PAT" ]; then
-                      echo "::error::CODEX_REVIEW_TRIGGER_PAT secret is missing" >&2
+                      echo "::error::OWNER_TOKEN is missing from the owner-token environment" >&2
                       exit 1
                   fi
 

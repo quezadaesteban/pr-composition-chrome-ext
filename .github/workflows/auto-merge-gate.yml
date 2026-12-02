@@ -1,0 +1,199 @@
+name: Auto-merge Gate
+
+# Merges a PR without a person once everything that would have caught a mistake
+# has passed on its current head commit. Only PRs labelled auto-merge are
+# considered, and only when quezadaesteban put that label on the PR or on the
+# issue it closes: an agent may mirror the label from its issue onto the PR, but
+# the gate never takes an agent's word for it.
+#
+# A labelled PR merges when all of these hold for its head commit:
+#   - it is not a draft and carries neither codex-review-cap nor do-not-merge
+#   - it changes no high-risk path (HIGH_RISK below): those always need a person
+#   - Codex's code review and security review both completed on the head commit,
+#     the code review left no unresolved findings and the security review raised
+#     none on that commit
+#   - every review thread is resolved (a finding is fixed, or answered and closed)
+#   - the description carries a local-verification stamp for the head commit,
+#     written by scripts/pr-verify.sh after tests and lint passed (no CI suite:
+#     Actions minutes are a budget, so the stamp is trusted instead)
+# Whatever is missing is shown as the auto-merge-gate commit status on the PR.
+#
+# Billing: every trigger is filtered on the auto-merge label at the job level, so
+# runs for unlabelled PRs are skipped and cost nothing. A labelled PR costs a
+# handful of one-minute runs.
+#
+# Safety: pull_request_target and issue_comment both run this file as it is on
+# main, never a PR's copy of it, and the job checks nothing out and runs no PR
+# code. pull_request_review(_thread) events are deliberately not used: they run
+# the PR's own copy of the workflow, which a PR could rewrite to merge itself.
+# After resolving the last thread by hand, comment /gate to re-check.
+#
+# Merging: main's ruleset wants an approval that only an admin may skip, and
+# GITHUB_TOKEN is not an admin, so the merge itself uses OWNER_TOKEN, a
+# fine-grained PAT of quezadaesteban (Contents, Issues and Pull requests: read
+# and write), shared with codex-review-for-agents.yml. It is a secret of the
+# owner-token environment, whose deployment branches are limited to main: this
+# job runs as main and can read it, while a workflow a PR branch adds runs as
+# that branch and cannot. Never make it a repository secret, which every
+# same-repo PR branch can read. Until it is set, a PR that passes everything
+# gets a pending "a person merges".
+on:
+    pull_request_target:
+        types: [labeled, unlabeled, edited, ready_for_review, reopened]
+    issue_comment:
+        types: [created, edited]
+
+concurrency:
+    group: auto-merge-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+    cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+    gate:
+        if: >-
+            (github.event_name == 'pull_request_target' &&
+             github.event.pull_request.base.ref == github.event.repository.default_branch &&
+             contains(github.event.pull_request.labels.*.name, 'auto-merge')) ||
+            (github.event_name == 'issue_comment' &&
+             github.event.issue.pull_request &&
+             contains(github.event.issue.labels.*.name, 'auto-merge') &&
+             (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' ||
+              (github.event.action == 'created' && startsWith(github.event.comment.body, '/gate') &&
+               (github.event.comment.user.login == 'quezadaesteban' || github.event.comment.user.login == 'nexlab-agents'))))
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        environment: owner-token
+        permissions:
+            contents: read
+            pull-requests: read
+            issues: read
+            statuses: write
+        env:
+            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            MERGE_TOKEN: ${{ secrets.OWNER_TOKEN }}
+            REPO: ${{ github.repository }}
+            PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+            OWNER_LOGIN: quezadaesteban
+            CODEX_LOGIN: chatgpt-codex-connector[bot]
+            LABEL: auto-merge
+            # extended regexes on the repo-relative path. Start strict, loosen with
+            # evidence: a path leaves this list when its PRs keep coming back clean.
+            # Changing this list is itself a .github/ change, so it needs a person.
+            HIGH_RISK: |-
+                ^\.github/
+                ^\.claude/(settings|hooks/)
+                ^scripts/pr-verify\.sh$
+                # what the extension may reach, and what ships to the store
+                ^extension/manifest\.json$
+                ^package(-lock)?\.json$
+                ^scripts/(build|package)\.mjs$
+                ^src/background\.js$
+        steps:
+            - name: Evaluate and merge
+              run: |
+                  set -euo pipefail
+                  pr="$(gh api "repos/$REPO/pulls/$PR_NUMBER")"
+                  head_sha="$(jq -r '.head.sha' <<< "$pr")"
+                  export HEAD_SHA="$head_sha"
+
+                  status() {
+                      gh api -X POST "repos/$REPO/statuses/$head_sha" -f state="$1" -f context=auto-merge-gate \
+                          -f description="${2:0:140}" > /dev/null
+                      echo "$1: $2"
+                  }
+                  wait_for() { status pending "$1"; exit 0; }
+
+                  [ "$(jq -r '.state' <<< "$pr")" = open ] || { echo "PR is not open."; exit 0; }
+                  # only PRs into the default branch: OWNER_TOKEN never merges into a branch an agent made
+                  [ "$(jq -r '.base.ref' <<< "$pr")" = "$(jq -r '.base.repo.default_branch' <<< "$pr")" ] ||
+                      { echo "PR is not into the default branch."; exit 0; }
+                  [ "$(jq -r '.draft' <<< "$pr")" = false ] || wait_for "Draft"
+                  [ "$(jq -r '.head.repo.full_name' <<< "$pr")" = "$REPO" ] || wait_for "PRs from forks never auto-merge"
+                  labels="$(jq -r '.labels[].name' <<< "$pr")"
+                  grep -qx "$LABEL" <<< "$labels" || { echo "No $LABEL label."; exit 0; }
+                  if grep -qxE 'codex-review-cap|do-not-merge' <<< "$labels"; then
+                      wait_for "Labelled $(grep -xE 'codex-review-cap|do-not-merge' <<< "$labels" | head -1): needs a person"
+                  fi
+
+                  # who put the label on: the PR's own timeline, else the one open issue it
+                  # closes. The PR body is the agent's to write, so one closing reference to an
+                  # open issue is all it can point at: an old closed issue, or a PR naming
+                  # several, never borrows a label
+                  labelled_by() {
+                      gh api --paginate "repos/$REPO/issues/$1/timeline" \
+                          --jq ".[] | select(.event == \"labeled\" and .label.name == \"$LABEL\") | .actor.login" | tail -n 1
+                  }
+                  authorised=''
+                  if [ "$(labelled_by "$PR_NUMBER")" = "$OWNER_LOGIN" ]; then
+                      authorised="PR #$PR_NUMBER"
+                  else
+                      closes="$(jq -r '.body // ""' <<< "$pr" | grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?) #[0-9]+' | grep -oE '[0-9]+' | sort -u || true)"
+                      if [ "$(grep -c . <<< "$closes" || true)" = 1 ]; then
+                          issue_json="$(gh api "repos/$REPO/issues/$closes")"
+                          if [ "$(jq -r '.state' <<< "$issue_json")" = open ] &&
+                              [ "$(jq -r '.pull_request // empty' <<< "$issue_json")" = "" ] &&
+                              jq -r '.labels[].name' <<< "$issue_json" | grep -qx "$LABEL" &&
+                              [ "$(labelled_by "$closes")" = "$OWNER_LOGIN" ]; then
+                              authorised="issue #$closes"
+                          fi
+                      fi
+                  fi
+                  [ -n "$authorised" ] || wait_for "$LABEL was not set by $OWNER_LOGIN on this PR or the issue it closes"
+
+                  files_json="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[] | {filename, previous_filename}')"
+                  # the files API stops at 3,000: a short list could hide a risky path, so hold
+                  listed="$(grep -c . <<< "$files_json" || true)"
+                  [ "$listed" = "$(jq -r '.changed_files' <<< "$pr")" ] ||
+                      wait_for "File list incomplete ($listed of $(jq -r '.changed_files' <<< "$pr") files): a person merges"
+                  files="$(jq -r '.filename, (.previous_filename // empty)' <<< "$files_json")"
+                  risky="$(grep -E -f <(printf '%s\n' "$HIGH_RISK" | grep -v '^#') <<< "$files" | head -3 | paste -sd, - || true)"
+                  [ -z "$risky" ] || wait_for "High-risk paths need a person: $risky"
+
+                  comments="$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == env.CODEX_LOGIN) | .body')"
+                  state="$(grep -oE 'codex-review-state:v1 \{.*\} -->' <<< "$comments" | tail -n 1 | sed -E 's/^codex-review-state:v1 //; s/ -->$//' || true)"
+                  [ -n "$state" ] || wait_for "Waiting for Codex to review"
+                  jq -e --arg sha "$head_sha" '.code_review.commit_sha == $sha and .code_review.status == "completed"' <<< "$state" > /dev/null ||
+                      wait_for "Waiting for Codex code review of ${head_sha:0:7}"
+                  jq -e '.code_review.has_unresolved_findings == false' <<< "$state" > /dev/null ||
+                      wait_for "Codex has findings on this commit: push a fix, or a person merges"
+                  jq -e --arg sha "$head_sha" '.security_review.commit_sha == $sha and .security_review.status == "completed"' <<< "$state" > /dev/null ||
+                      wait_for "Waiting for Codex security review of ${head_sha:0:7}"
+                  # the security review's has_unresolved_findings is true or null, never false,
+                  # so read its findings instead: any made on this commit hold the PR, resolved
+                  # or not, so only a fix that reviews clean (or a person) gets past one
+                  sec_findings="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments" --jq '.[]
+                      | select(.user.login == env.CODEX_LOGIN and .original_commit_id == env.HEAD_SHA
+                               and (.body | contains("codex-security-review-finding:v1"))) | .id')"
+                  [ -z "$sec_findings" ] ||
+                      wait_for "Codex security review raised findings on this commit: push a fix, or a person merges"
+
+                  # every page of threads, not just the first 100: one "1" per unresolved thread.
+                  # $owner/$name/$number/$endCursor are GraphQL variables, not shell ones
+                  # shellcheck disable=SC2016
+                  threads="$(gh api graphql --paginate -F owner="${REPO%%/*}" -F name="${REPO##*/}" -F number="$PR_NUMBER" -f query='
+                      query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+                        repository(owner: $owner, name: $name) {
+                          pullRequest(number: $number) {
+                            reviewThreads(first: 100, after: $endCursor) {
+                              nodes { isResolved }
+                              pageInfo { hasNextPage endCursor }
+                            }
+                          }
+                        }
+                      }' --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | 1')"
+                  # counted apart from the call: a failed query must stop the job, not read as 0
+                  unresolved="$(grep -c . <<< "$threads" || true)"
+                  [ "$unresolved" = 0 ] || wait_for "$unresolved review thread(s) unresolved"
+
+                  stamp="$(jq -r '.body // ""' <<< "$pr" | grep -oE 'local-verification:v1 \{.*\} -->' | tail -n 1 | sed -E 's/^local-verification:v1 //; s/ -->$//' || true)"
+                  [ -n "$stamp" ] || wait_for "No local-verification stamp: run scripts/pr-verify.sh"
+                  jq -e --arg sha "$head_sha" '.head == $sha' <<< "$stamp" > /dev/null ||
+                      wait_for "Stamp is for $(jq -r '.head[0:7]' <<< "$stamp"), head is ${head_sha:0:7}: run scripts/pr-verify.sh again"
+                  jq -e '.tests == "pass" and .lint == "pass"' <<< "$stamp" > /dev/null || wait_for "Stamp does not record passing tests and lint"
+
+                  [ -n "$MERGE_TOKEN" ] ||
+                      wait_for "All checks passed for ${head_sha:0:7}; OWNER_TOKEN is not set, so a person merges"
+                  status success "All checks passed for ${head_sha:0:7} ($authorised); merging"
+                  GH_TOKEN="$MERGE_TOKEN" gh api -X PUT "repos/$REPO/pulls/$PR_NUMBER/merge" -f sha="$head_sha" -f merge_method=merge > /dev/null
+                  echo "Merged #$PR_NUMBER at ${head_sha:0:7}."
