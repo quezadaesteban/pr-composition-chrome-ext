@@ -57,6 +57,9 @@ branch="$(git rev-parse --abbrev-ref HEAD)"
 head_sha="$(git rev-parse HEAD)"
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "commit or stash your changes first: the stamp names a commit, so it must be what was tested"
+# an untracked file is tested but is not in the commit the stamp names (ignored files are fine)
+[ -z "$(git status --porcelain --untracked-files=normal | grep '^??' || true)" ] ||
+    fail "untracked files would be tested but are not in the commit: add or remove them (git status)"
 
 pr_json="$(gh api "repos/$repo/pulls?head=${repo%%/*}:$branch&state=open" --jq '.[0] // empty')"
 [ -n "$pr_json" ] || fail "no open PR for $branch in $repo: open it first"
@@ -124,6 +127,9 @@ fi
 
 # lint must not have left the commit behind
 [ "$(git rev-parse HEAD)" = "$head_sha" ] || fail "HEAD moved during the run: run this again"
+# an untracked file is tested but is not in the commit the stamp names (ignored files are fine)
+[ -z "$(git status --porcelain --untracked-files=normal | grep '^??' || true)" ] ||
+    fail "untracked files would be tested but are not in the commit: add or remove them (git status)"
 
 stamp="$(jq -cn \
     --arg head "$head_sha" \
