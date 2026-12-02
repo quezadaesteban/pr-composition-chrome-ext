@@ -53,7 +53,7 @@ export PR_SCREENSHOTS_REPO=owner/repo
 unset CLAUDE_CODE_REMOTE
 
 for name in desktop-light desktop-dark phone-dark; do
-    printf 'png %s' "$name" > "${TMP}/shots/${name}.png"
+    printf '\211PNG\r\n\032\n%s' "$name" > "${TMP}/shots/${name}.png"
 done
 
 stamp='<!-- local-verification:v1 {"head":"0123456"} -->'
@@ -69,7 +69,7 @@ check "branch pr-screenshots exists" '[ -n "$tip" ]'
 check "both images committed under pr-7/" \
     '[ "$(git --git-dir="${TMP}/remote.git" ls-tree -r --name-only "$tip" | paste -sd, -)" = "pr-7/desktop-dark.png,pr-7/desktop-light.png" ]'
 check "image bytes are the files given" \
-    '[ "$(git --git-dir="${TMP}/remote.git" show "$tip:pr-7/desktop-light.png")" = "png desktop-light" ]'
+    'git --git-dir="${TMP}/remote.git" show "$tip:pr-7/desktop-light.png" | cmp -s - "${TMP}/shots/desktop-light.png"'
 check "links point at the screenshots commit" \
     'grep -qF "https://github.com/owner/repo/blob/$tip/pr-7/desktop-light.png?raw=1" <<< "$body"'
 check "one section" '[ "$(grep -c "pr-screenshots:v1 start" <<< "$body")" = 1 ]'
@@ -145,6 +145,14 @@ mkdir -p "${TMP}/other" && cp "${TMP}/shots/phone-dark.png" "${TMP}/other/"
 check "refuses two images with one name" '! "$SCRIPT" "${TMP}/shots/phone-dark.png" "${TMP}/other/phone-dark.png" > /dev/null 2>&1'
 cp "${TMP}/shots/phone-dark.png" "${TMP}/shots/bad name.png"
 check "refuses a file name with a space" '! "$SCRIPT" "${TMP}/shots/bad name.png" > /dev/null 2>&1'
+ln -s "${TMP}/shots/phone-dark.png" "${TMP}/shots/link.png"
+check "refuses a symlink" '! "$SCRIPT" "${TMP}/shots/link.png" > /dev/null 2>&1'
+printf 'oauth_token: secret' > "${TMP}/shots/fake.png"
+check "refuses a .png that isn't an image" '! "$SCRIPT" "${TMP}/shots/fake.png" > /dev/null 2>&1'
+printf 'RIFF\004\000\000\000WAVEfmt ' > "${TMP}/shots/sound.webp"
+check "refuses a RIFF file that isn't webp" '! "$SCRIPT" "${TMP}/shots/sound.webp" > /dev/null 2>&1'
+mkdir -p "${TMP}/real" && printf 'GIF87a%s' x > "${TMP}/real/a.gif" && printf 'RIFF\004\000\000\000WEBPVP8 ' > "${TMP}/real/b.webp" && printf '\377\330\377\340' > "${TMP}/real/c.jpg"
+check "takes gif, webp and jpg signatures" '"$SCRIPT" --pr 17 "${TMP}/real/a.gif" "${TMP}/real/b.webp" "${TMP}/real/c.jpg" > /dev/null 2>&1'
 check "refuses no images" '! "$SCRIPT" > /dev/null 2>&1'
 printf 'Intro.\n<!-- pr-screenshots:v1 start -->\nold\n\n%s\n' "$stamp" > "${TMP}/bodies/9"
 before="$(git ls-remote "${TMP}/remote.git" refs/heads/pr-screenshots | cut -f1)"

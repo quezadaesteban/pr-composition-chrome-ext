@@ -40,7 +40,11 @@ command -v gh > /dev/null || fail "gh is required"
 command -v jq > /dev/null || fail "jq is required"
 
 images=("$@")
+blobs=()
 for f in "${images[@]}"; do
+    # a symlink could point at any file the caller can read (a gh config, a
+    # key) and publish it for good on the branch: take only regular files
+    [ ! -L "$f" ] || fail "$f is a symlink: pass the image file itself"
     [ -f "$f" ] || fail "$f is not a file"
     case "$(printf '%s' "${f##*.}" | tr '[:upper:]' '[:lower:]')" in
         png|jpg|jpeg|gif|webp) ;;
@@ -49,8 +53,24 @@ for f in "${images[@]}"; do
     name="$(basename -- "$f")"
     [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || fail "$name: use letters, digits, dots, dashes and underscores in file names"
     [ -n "${name%.*}" ] || fail "$name: the name before the extension is the caption, so it can't be empty"
+    # the contents must be an image too, whatever the name or a link in a
+    # parent directory says
+    case "$(head -c 12 -- "$f" | od -An -tx1 | tr -d ' \n')" in
+        89504e470d0a1a0a*|ffd8ff*|474946383[79]61*|52494646????????57454250) ;;
+        *) fail "$f: its contents are not a png, jpg, gif or webp image" ;;
+    esac
     size="$(wc -c < "$f")"  # macOS pads the count with spaces
     [ "$((size))" -le 10485760 ] || fail "$f is over 10 MB: resize it"
+    # hash it once, here, and push that blob: the checks above read the path,
+    # which could be swapped for a link before a later read. The blob can't,
+    # so it gets the same checks again
+    blob="$(git hash-object -w -- "$f")"
+    case "$(git cat-file blob "$blob" | head -c 12 | od -An -tx1 | tr -d ' \n')" in
+        89504e470d0a1a0a*|ffd8ff*|474946383[79]61*|52494646????????57454250) ;;
+        *) fail "$f changed while it was read: run this again" ;;
+    esac
+    [ "$(git cat-file -s "$blob")" -le 10485760 ] || fail "$f changed while it was read: run this again"
+    blobs+=("$blob")
 done
 dupe="$(for f in "${images[@]}"; do basename -- "$f"; done | sort | uniq -d | head -n 1)"
 [ -z "$dupe" ] || fail "two images are named $dupe"
@@ -103,9 +123,8 @@ for attempt in 1 2 3 4; do
     else
         git read-tree --empty
     fi
-    for f in "${images[@]}"; do
-        blob="$(git hash-object -w -- "$f")"
-        git update-index --add --cacheinfo "100644,$blob,pr-$pr_number/$(basename -- "$f")"
+    for i in "${!images[@]}"; do
+        git update-index --add --cacheinfo "100644,${blobs[$i]},pr-$pr_number/$(basename -- "${images[$i]}")"
     done
     tree="$(git write-tree)"
     msg="Screenshots for PR #$pr_number at ${head_sha:0:7}"
