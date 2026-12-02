@@ -42,6 +42,7 @@ case "$args" in
         for a in "$@"; do case "$a" in body=*) printf '%s' "${a#body=}" > "$BODIES/$n" ;; esac; done ;;
     *".head.sha"*) echo 0123456789abcdef0123456789abcdef01234567 ;;
     *".body"*)
+        [ -z "${FAIL_BODY:-}" ] || exit 1
         cat "$BODIES/$n" 2> /dev/null || true ;;
     *) echo "fake gh: unexpected call: $args" >&2; exit 1 ;;
 esac
@@ -152,6 +153,7 @@ check "and leaves that description alone" 'grep -qF "$stamp" "${TMP}/bodies/9"'
 printf 'Intro.\n<!-- pr-screenshots:v1 end -->\nmid\n<!-- pr-screenshots:v1 start -->\nold\n\n%s\n' "$stamp" > "${TMP}/bodies/10"
 check "refuses an end marker before its start" '! "$SCRIPT" --pr 10 "${TMP}/shots/phone-dark.png" > /dev/null 2>&1'
 check "and leaves that description alone too" 'grep -qF "$stamp" "${TMP}/bodies/10" && grep -qF "mid" "${TMP}/bodies/10"'
+check "a failed description read stops the run" '! FAIL_BODY=1 "$SCRIPT" --pr 9 "${TMP}/shots/phone-dark.png" > /dev/null 2>&1'
 check "a refused run publishes no images" '[ "$(git ls-remote "${TMP}/remote.git" refs/heads/pr-screenshots | cut -f1)" = "$before" ]'
 cp "${TMP}/shots/phone-dark.png" "${TMP}/shots/.png"
 check "refuses an empty caption" '! "$SCRIPT" "${TMP}/shots/.png" > /dev/null 2>&1'
