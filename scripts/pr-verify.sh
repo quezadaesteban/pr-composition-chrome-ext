@@ -14,6 +14,9 @@
 # /security-review in Claude Code, or your tool's closest equivalent). The script
 # cannot check those: it records what you tell it, so only list what really ran.
 #
+# A PR that changes UI files (PR_VERIFY_UI below) and has no screenshots
+# section gets a warning, not a failure: run scripts/pr-screenshots.sh.
+#
 # Lint runs here too, on what the PR changes. Override it with PR_VERIFY_LINT='<command>'.
 #   prettier --check on the files the PR changes
 #   always: git diff --check against the PR's base (whitespace errors, conflict markers)
@@ -167,3 +170,11 @@ fi
 
 gh api -X PATCH "repos/$repo/pulls/$pr_number" -f body="$body" > /dev/null
 echo "== stamped PR #$pr_number for ${head_sha:0:7} (base $pr_base)"
+
+# the screenshots belong in the PR, not only in a chat: remind, never block (a
+# change to these files is not always visible)
+ui_re="${PR_VERIFY_UI:-^(src/(content|dom)\.js$|src/style\.css$|demo/)}"
+ui_files="$(printf '%s\n' "${changed_files[@]+"${changed_files[@]}"}" | grep -E "$ui_re" | head -n 3 | paste -sd, - || true)"
+if [ -n "$ui_files" ] && ! grep -qF '<!-- pr-screenshots:v1 start -->' <<< "$body"; then
+    echo "pr-verify: this PR changes UI files ($ui_files) and has no screenshots: if it changes how something looks, run ./scripts/pr-screenshots.sh <images>" >&2
+fi
