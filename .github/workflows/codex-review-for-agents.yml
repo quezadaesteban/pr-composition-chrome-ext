@@ -1,0 +1,115 @@
+name: Trigger Codex Review for Agent PRs
+
+# Codex automatic reviews run under the ChatGPT account linked to the GitHub user
+# who opens the PR. PRs opened by nexlab-agents are not linked to Esteban's account,
+# so this posts “@codex review” as quezadaesteban via a tightly scoped fine-grained PAT.
+# pull_request_target runs this file as it is on main, never a PR's copy of it, so a PR cannot change the step
+# that holds the PAT; the job checks nothing out and runs no code from the PR.
+#
+# Codex re-reviews new commits on its own only for PRs opened by the linked account,
+# so an agent PR used to get exactly one review: whatever the agent pushed after the
+# findings (usually the fixes) reached main unreviewed. Every push now asks again,
+# until Codex has reviewed the PR's current head, up to MAX_ROUNDS requests per PR.
+# Past the cap the PR gets the codex-review-cap label and one comment, and a person
+# decides: the review loop is not converging, or the approach needs a second look.
+on:
+    pull_request_target:
+        types: [opened, reopened, ready_for_review, synchronize]
+
+# an agent often pushes several commits in a row. a new push cancels the run still
+# waiting out SETTLE_SECONDS for the previous one, so a burst costs one request,
+# made for its last commit
+concurrency:
+    group: codex-review-trigger-${{ github.event.pull_request.number }}
+    cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+    request-codex-review:
+        if: >-
+            github.event.pull_request.user.login == 'nexlab-agents' &&
+            !github.event.pull_request.draft &&
+            github.event.pull_request.head.repo.full_name == github.repository
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        # GITHUB_TOKEN reads the PR and labels it at the cap. The PAT is used for
+        # nothing but posting “@codex review”
+        permissions:
+            pull-requests: write
+            issues: write
+        env:
+            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            REPO: ${{ github.repository }}
+            PR_NUMBER: ${{ github.event.pull_request.number }}
+            EVENT_ACTION: ${{ github.event.action }}
+            EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+            TRIGGER_LOGIN: quezadaesteban
+            CODEX_LOGIN: chatgpt-codex-connector[bot]
+            # three requests, the opening one included, matches the round cap in
+            # AGENTS.md: past it the reviewer is mostly re-finding old code
+            MAX_ROUNDS: '3'
+            SETTLE_SECONDS: '120'
+            CAP_LABEL: codex-review-cap
+        steps:
+            - name: Request a Codex review of the current head
+              env:
+                  TRIGGER_PAT: ${{ secrets.CODEX_REVIEW_TRIGGER_PAT }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "$TRIGGER_PAT" ]; then
+                      echo "::error::CODEX_REVIEW_TRIGGER_PAT secret is missing" >&2
+                      exit 1
+                  fi
+
+                  if [ "$EVENT_ACTION" = synchronize ]; then
+                      sleep "$SETTLE_SECONDS"
+                  fi
+
+                  # a later push has its own run (this one was not cancelled only if
+                  # that run started after the wait): act on the newest head only
+                  head_sha="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')"
+                  if [ "$head_sha" != "$EVENT_HEAD_SHA" ]; then
+                      echo "Head moved to $head_sha since this push; its own run handles it."
+                      exit 0
+                  fi
+
+                  comments="$(mktemp)"
+                  gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+                      --jq '.[] | {login: .user.login, body: .body}' > "$comments"
+
+                  # Codex keeps one summary comment per PR and edits it; its
+                  # codex-review-state marker names the commit the code review covered
+                  reviewed_sha="$(jq -r --arg codex "$CODEX_LOGIN" '
+                      select(.login == $codex)
+                      | .body
+                      | capture("codex-review-state:v1 (?<state>\\{.*?\\}) -->")
+                      | .state | fromjson | .code_review.commit_sha // empty
+                  ' "$comments" | tail -n 1)"
+                  if [ "$reviewed_sha" = "$head_sha" ]; then
+                      echo "Codex has already reviewed $head_sha."
+                      exit 0
+                  fi
+
+                  # rounds asked so far, by this workflow or by hand. Only an exact
+                  # “@codex review” counts: Codex's own summary quotes the phrase
+                  rounds="$(jq -r --arg who "$TRIGGER_LOGIN" '
+                      select(.login == $who and (.body | gsub("^\\s+|\\s+$"; "")) == "@codex review")
+                      | 1
+                  ' "$comments" | wc -l | tr -d ' ')"
+
+                  if [ "$rounds" -ge "$MAX_ROUNDS" ]; then
+                      echo "Round cap reached ($rounds/$MAX_ROUNDS); $head_sha stays unreviewed."
+                      # create the label the first time; a 422 means it already exists
+                      gh api -X POST "repos/$REPO/labels" -f name="$CAP_LABEL" -f color=d93f0b \
+                          -f description="Codex review round cap reached: needs a person" > /dev/null 2>&1 || true
+                      gh api -X POST "repos/$REPO/issues/$PR_NUMBER/labels" -f "labels[]=$CAP_LABEL" > /dev/null
+                      if ! grep -Fq 'codex-review-cap:v1' "$comments"; then
+                          gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -f body="<!-- codex-review-cap:v1 -->
+                  Codex has been asked to review this PR $rounds times, the cap for an agent PR, and the head (\`${head_sha:0:7}\`) has changed since its last review. No further review will be requested automatically: a person should read the findings and decide whether the approach needs rethinking. Comment \`@codex review\` to ask for one more round by hand." > /dev/null
+                      fi
+                      exit 0
+                  fi
+
+                  GH_TOKEN="$TRIGGER_PAT" gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -f body='@codex review' > /dev/null
+                  echo "Requested Codex review round $((rounds + 1))/$MAX_ROUNDS for $head_sha."
